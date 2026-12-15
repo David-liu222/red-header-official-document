@@ -16,6 +16,7 @@ import zipfile
 from datetime import date as calendar_date
 from pathlib import Path
 
+from red_header_form import audit_attachment_form, form_prefix
 from apply_red_header_docx import (
     DEFAULT_NUMBER_LINE_PT,
     RED_LINE_WIDTH_PT,
@@ -139,12 +140,15 @@ def main():
     parser.add_argument("--json", action="store_true", help="输出 JSON")
     parser.add_argument('--page-images', type=Path, help='最终DOCX完整渲染PNG目录；逐页检测正文区域空白，不能用局部截图代替')
     parser.add_argument('--execution-layout', action='store_true', help='真实执行内发文：表头居中加粗、仿宋小四固定22磅及序号/标点专项检查')
+    parser.add_argument('--attachment-form', action='store_true', help='版记后单独起页的一张带联络栏的附件表单，配合--execution-layout及--source')
     parser.add_argument('--distribution-template', type=Path, help='用户已确认的固定印发栏JSON；仅真实执行内发文适用')
     parser.add_argument('--copy-to', help='已确认的抄送范围，与生成时一致')
     parser.add_argument('--issue-unit', help='印发栏发文单位，与生成时一致')
     parser.add_argument('--print-count', type=int, help='已确认的共印份数')
     parser.add_argument('--keep-table-together', type=int, action='append', default=[], help='与真实执行修正同步：已渲染确认可整页容纳的表格序号')
     args = parser.parse_args()
+    if args.attachment_form and not args.execution_layout:
+        parser.error('单张附件表单检查须同时指定--execution-layout')
     if args.execution_layout:
         from revise_internal_execution_docx import subheading
     supplied = any(v is not None for v in (args.copy_to, args.issue_unit, args.print_count))
@@ -348,6 +352,8 @@ def main():
         signer_evidence = {}
         if len(signers) == 1:
             signer_paragraph = signers[0][1]
+            if re.fullmatch(r'签\s*发\s*人\s*[:：]\s*', signer_paragraph.text.strip()):
+                add('签发人姓名待核', 'manual', '原栏为空，保留签发位置，核实后再定稿')
             signer_pos = next(i for i, p in enumerate(doc.paragraphs) if p._p is signer_paragraph._p)
             next_paragraph = doc.paragraphs[signer_pos + 1] if signer_pos + 1 < len(doc.paragraphs) else None
             label_runs = signer_paragraph.runs
@@ -487,6 +493,20 @@ def main():
             verified = template is not None and bool(args.title)
             add('印发栏与已核实的模板或字段逐项一致', 'pass' if verified else 'manual',
                 '已比对主题、抄送、发文单位、印数' if verified else '需用本次标题和已核实的印发字段或模板比对')
+    form_nodes = set()
+    if args.attachment_form or (args.execution_layout and
+            (form_prefix(doc) or (args.source and form_prefix(source_document)))):
+        problems, form_nodes = audit_attachment_form(doc, source_document if args.source else None)
+        add('随文表单另页、表题、联络栏、表格定位及可用原稿比对',
+            'fail' if problems else 'pass', problems, 'error' if problems else 'info')
+        if not args.source:
+            add('附件文字、各单元格、合并和列网格未变', 'manual', '缺少--source原稿副本，须逐项核对')
+        else:
+            add('随表通知正文与比对稿一致', 'pass' if source_content_equal else 'fail',
+                '按正文字符顺序比对，忽略排版空白，文号和版记另查。改写稿须另用对应文字底稿比对。',
+                'info' if source_content_equal else 'error')
+        add('落款与版记、表题与填写区分页', 'manual',
+            '逐页核对落款与三行版记同页，各分区表头与首行填写区同页，末页备注完整')
     body_candidates = [
         (idx, p)
         for idx, p in paragraphs
@@ -494,6 +514,7 @@ def main():
         and p.text.strip() != issuing_number
         and not is_signer_paragraph(p)
         and p._p not in distribution_nodes
+        and p._p not in form_nodes
     ]
     font_issues = []
     recipient_font_issues = []
@@ -671,7 +692,7 @@ def main():
 
     if args.source:
         for p in doc.paragraphs:
-            if is_title(p):
+            if is_title(p) or p._p in form_nodes:
                 continue
             offset = 0
             for run in text_runs(p):

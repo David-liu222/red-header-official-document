@@ -14,6 +14,7 @@ import re
 from pathlib import Path
 
 from docx import Document
+from docx.enum.table import WD_TABLE_ALIGNMENT
 from docx.enum.section import WD_SECTION
 from docx.enum.style import WD_STYLE_TYPE
 from docx.enum.text import WD_ALIGN_PARAGRAPH, WD_LINE_SPACING, WD_TAB_ALIGNMENT
@@ -23,6 +24,7 @@ from docx.shared import Mm, Pt, RGBColor
 
 from red_header_distribution import (DISTRIBUTION_GAP_PT, distribution_values, find_block,
                                      parse_block, read_template, resolve_template)
+from red_header_form import audit_attachment_form, prepare_form_prefix
 from red_header_common import (attachment_start, closing, independent_heading, safe_blank, spacing_issues,
                                ppr_layers, bold_snapshot, mapped_bold, effective_bold, text_runs, furniture, tail_layout,
                                external_document_number)
@@ -354,6 +356,35 @@ def format_title_paragraph(paragraph):
         set_run(run, font=TITLE_FONT, size=22, bold=False, color="000000")
 
 
+def format_attachment_prefix(doc):
+    """Keep a recognized internal form separate from the indented body."""
+    form = prepare_form_prefix(doc)
+    if not form:
+        return set()
+    title = next(p for p in form[1:] if p.text.strip())
+    for p in form:
+        if p is title:
+            format_title_paragraph(p)
+            ppr = p._p.get_or_add_pPr()
+            ppr.remove_all('w:rPr')
+            first = next((r for r in text_runs(p) if r.text.strip()), None)
+            if first is not None:
+                ppr.append(deepcopy(first._r.rPr))
+        elif p is form[0]:
+            use_public_style(p)
+            reset_indent(p)
+            p.alignment = WD_ALIGN_PARAGRAPH.LEFT
+            set_exact_spacing(p, 28)
+            for r in text_runs(p):
+                set_run(r, font=BODY_FONT, size=14, bold=False, color='000000')
+        # Leave contact text and its tab stops intact.
+        p.paragraph_format.keep_with_next = True
+    table = doc.tables[0]
+    table._tbl.tblPr.remove_all('w:tblpPr', 'w:tblOverlap')
+    table.alignment = WD_TABLE_ALIGNMENT.CENTER
+    return {p._p for p in form}
+
+
 def set_east_asia_font(run, name: str):
     run.font.name = name
     rpr = run._element.get_or_add_rPr()
@@ -599,8 +630,15 @@ def write_distribution_block(doc, title, template, *, allow_existing=False):
     elif any(p._p.xpath('./*[not(self::w:pPr or self::w:r)] | ./w:pPr/w:sectPr | '
                         './w:r/*[not(self::w:rPr or self::w:t or self::w:tab)]') for p in block):
         raise ValueError("原印发栏含对象、批注、书签、域或分页，不能清空后重写。")
+    while date._p.getnext() is not block[0]._p:
+        gap = next((p for p in doc.paragraphs if p._p is date._p.getnext()), None)
+        if gap is None or not safe_blank(gap) or gap._p.xpath('.//w:sdt | .//w:ins | .//w:del | .//w:hyperlink'):
+            raise ValueError('日期与版记之间含受保护内容，请在副本上核对。')
+        remove_paragraph(gap)
     section = doc.sections[0]
     width = section.page_width - section.left_margin - section.right_margin
+    # Link only the signature and the three-line block. The attachment starts independently.
+    date.paragraph_format.keep_with_next = True
     for i, (p, value) in enumerate(zip(block, values)):
         p.clear()
         old = p._p.pPr
@@ -748,7 +786,9 @@ def apply(
     if title_paragraph is None:
         raise ValueError(f"未找到完整标题或连续的标题续行：{full_title}")
     # Do not restore direct or inherited source emphasis onto any title line.
-    source_bolds = {p._p: bold_snapshot(p) for p in original_paragraphs if p not in title_paragraphs}
+    form_nodes = format_attachment_prefix(doc) if sign_type == 'internal' and not inspection_material else set()
+    source_bolds = {p._p: bold_snapshot(p) for p in original_paragraphs
+                    if p not in title_paragraphs and p._p not in form_nodes}
 
     # Replace only recognized leading furniture. Unknown leading content or
     # embedded objects must be handled explicitly, not silently destroyed.
@@ -856,7 +896,7 @@ def apply(
                 break
     for paragraph in original_paragraphs:
         text = paragraph.text.strip()
-        if paragraph in title_paragraphs:
+        if paragraph in title_paragraphs or paragraph._p in form_nodes:
             continue
         use_public_style(paragraph)
         if paragraph in signature_paragraphs:
@@ -916,6 +956,10 @@ def apply(
             ppr.append(deepcopy(first._r.rPr))
     doc.core_properties.title = full_title
     doc.core_properties.subject = "套红头公文"
+    if form_nodes:
+        issues, _ = audit_attachment_form(doc, Document(input_path))
+        if issues:
+            raise ValueError('附件表单未通过复核。' + '。'.join(x['issue'] for x in issues))
     output_path.parent.mkdir(parents=True, exist_ok=True)
     doc.save(str(output_path))
     return output_path

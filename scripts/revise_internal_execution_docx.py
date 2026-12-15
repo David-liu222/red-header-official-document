@@ -19,10 +19,11 @@ from docx.text.paragraph import Paragraph
 
 from apply_red_header_docx import (set_spacing, set_exact_spacing, set_run, reset_indent,
                                   trim_line_padding, official_filename, find_title_paragraphs,
-                                  format_title_paragraph, public_style, use_public_style,
+                                  format_title_paragraph, format_attachment_prefix, public_style, use_public_style,
                                   trim_post_signature_blank_pages, write_distribution_block)
 from red_header_distribution import (block_issues, find_block, local_template, read_template,
                                      check_existing_values)
+from red_header_form import audit_attachment_form, grouped_form_headers
 from red_header_common import (effective_bold, text_runs, safe_blank, independent_heading, numbered_level,
                                recipient_layout_issues, title_format_issues,
                                effective_ppr, on, indent_issues, run_format_issues)
@@ -87,26 +88,28 @@ def table_shape(table):
 
 
 def revise_tables(doc, keep_together_tables=()):
+    groups = grouped_form_headers(doc)
     for ti, table in enumerate(doc.tables, 1):
         before = table_shape(table)
         for i, row in enumerate(table.rows):
-            if i == 0 and not row._tr.xpath('./w:trPr/w:tblHeader'):
+            header = i == 0 or i in groups
+            if i == 0 and not groups and not row._tr.xpath('./w:trPr/w:tblHeader'):
                 row._tr.get_or_add_trPr().append(OxmlElement('w:tblHeader'))
             for tc in row._tr.tc_lst:
                 cell = _Cell(tc, table)
-                if i == 0:
+                if header:
                     cell.vertical_alignment = WD_CELL_VERTICAL_ALIGNMENT.CENTER
                 for p in cell.paragraphs:
                     set_exact_spacing(p, 22)
                     reset_indent(p, chars=0)
                     prevent_leading_punctuation(p)
-                    p.paragraph_format.keep_with_next = i == 0 or (ti in keep_together_tables and i < len(table.rows) - 1)
+                    p.paragraph_format.keep_with_next = header or (ti in keep_together_tables and i < len(table.rows) - 1)
                     p.paragraph_format.keep_together = False
                     p.paragraph_format.page_break_before = False
-                    if i == 0:
+                    if header:
                         p.alignment = WD_ALIGN_PARAGRAPH.CENTER
                     for r in text_runs(p):
-                        set_run(r, font='仿宋', size=12, bold=True if i == 0 else effective_bold(r))
+                        set_run(r, font='仿宋', size=12, bold=True if header else effective_bold(r))
                     sync_marker(p)
         for edge in table._tbl.xpath('./w:tblPr/w:tblBorders/* | .//w:tcPr/w:tcBorders/*'):
             if edge.get(qn('w:val')) not in ('nil', 'none'):
@@ -145,7 +148,8 @@ def execution_parts(doc, title, no_recipient):
     return titles, body, recipient
 
 
-def revise(input_path, output_path, *, title, distribution_template=None, keep_together_tables=(), no_recipient=False):
+def revise(input_path, output_path, *, title, distribution_template=None, keep_together_tables=(),
+           no_recipient=False, allow_table_spacing_adjustment=False):
     if not is_zipfile(input_path):
         raise ValueError('输入不是可编辑的Word OOXML包；网页文件不能只改扩展名交付。')
     with ZipFile(input_path) as z:
@@ -177,6 +181,7 @@ def revise(input_path, output_path, *, title, distribution_template=None, keep_t
         format_title_paragraph(p)
         sync_marker(p)
     changes = []
+    preserve_spacing = allow_table_spacing_adjustment and bool(doc.tables)
     for p in body:
         old = p.text
         if p is recipient:
@@ -184,8 +189,12 @@ def revise(input_path, output_path, *, title, distribution_template=None, keep_t
         else:
             normalize_execution_paragraph(p)
         weights = [(run, effective_bold(run)) for run in text_runs(p)]
+        spacing = effective_ppr(p, 'spacing')
         use_public_style(p)
         set_spacing(p, indent_pt=None if p is recipient else 28)
+        if (preserve_spacing and p is not recipient and spacing.get('lineRule') == 'exact'
+                and 500 <= int(spacing.get('line', '0')) < 560):
+            set_exact_spacing(p, int(spacing['line']) / 20)
         p.alignment = WD_ALIGN_PARAGRAPH.LEFT
         prevent_leading_punctuation(p)
         p.paragraph_format.keep_with_next = independent_heading(p.text) or subheading(p.text.strip())
@@ -195,6 +204,7 @@ def revise(input_path, output_path, *, title, distribution_template=None, keep_t
         sync_marker(p)
         if old != p.text:
             changes.append({'before': old, 'after': p.text})
+    form_nodes = format_attachment_prefix(doc)
     revise_tables(doc, keep_together_tables)
     template = distribution_template
     if template is None and recipient is not None:
@@ -205,6 +215,10 @@ def revise(input_path, output_path, *, title, distribution_template=None, keep_t
     if template is not None or block:
         write_distribution_block(doc, title, template, allow_existing=True)
     trim_post_signature_blank_pages(doc)
+    if form_nodes:
+        issues, _ = audit_attachment_form(doc, Document(input_path))
+        if issues:
+            raise ValueError('附件表单未通过复核。' + '。'.join(x['issue'] for x in issues))
     output_path.parent.mkdir(parents=True, exist_ok=True)
     doc.save(output_path)
     return output_path, changes
@@ -232,20 +246,24 @@ def execution_issues(doc, title, template=None, keep_together_tables=(), *, no_r
             issues.append({'issue': '闭合标点位于段首', 'text': p.text[:50]})
         if not on(effective_ppr(p, 'kinsoku').get('val')):
             issues.append({'issue': '未启用中文行首尾禁则', 'text': p.text[:50]})
+    groups = grouped_form_headers(doc)
     for i, table in enumerate(doc.tables, 1):
         for ri, row in enumerate(table.rows):
+            header = ri == 0 or ri in groups
             for tc in row._tr.tc_lst:
                 cell = _Cell(tc, table)
                 for p in cell.paragraphs:
                     spacing = effective_ppr(p, 'spacing')
                     if spacing.get('lineRule') != 'exact' or spacing.get('line') != '440':
                         issues.append({'table': i, 'row': ri + 1, 'issue': '表内行距不是固定22磅'})
-                    if ri == 0 and (effective_ppr(p, 'jc').get('val') != 'center' or cell.vertical_alignment != WD_CELL_VERTICAL_ALIGNMENT.CENTER):
-                        issues.append({'table': i, 'issue': '表头未水平及垂直居中'})
-                    if ri > 0 and p.paragraph_format.keep_with_next and i not in keep_together_tables:
+                    if header and (effective_ppr(p, 'jc').get('val') != 'center' or cell.vertical_alignment != WD_CELL_VERTICAL_ALIGNMENT.CENTER):
+                        issues.append({'table': i, 'row': ri + 1, 'issue': '表头未水平及垂直居中'})
+                    if ri in groups and not on(effective_ppr(p, 'keepNext').get('val')):
+                        issues.append({'table': i, 'row': ri + 1, 'issue': '分区表头应与首行填写区相随'})
+                    if not header and p.paragraph_format.keep_with_next and i not in keep_together_tables:
                         issues.append({'table': i, 'row': ri + 1, 'issue': '表内存在连续与下段同页链'})
                     for r in text_runs(p):
-                        if r.text.strip() and run_format_issues(r, font='仿宋', size=12, bold=True if ri == 0 else None):
+                        if r.text.strip() and run_format_issues(r, font='仿宋', size=12, bold=True if header else None):
                             issues.append({'table': i, 'row': ri + 1, 'issue': '表内字体/字号或表头加粗不符', 'text': r.text[:30]})
         previous = table._tbl.getprevious()
         if previous is not None and previous.tag == qn('w:p'):
@@ -265,11 +283,14 @@ def main():
     parser.add_argument('--no-recipient', action='store_true', help='原稿无主送时首段按正文缩进，即使以冒号结尾')
     parser.add_argument('--distribution-template', type=Path, help='用户已确认的固定copy_to、issue_unit、print_count JSON')
     parser.add_argument('--change-report', type=Path)
+    parser.add_argument('--allow-table-spacing-adjustment', action='store_true',
+                        help='仅有表格且已验证时，保留原有25至28磅正文固定行距，修正后须重新渲染')
     parser.add_argument('--keep-table-together', type=int, action='append', default=[], help='经独立渲染确认可容纳一页的小表序号；长表不得使用，可重复传入')
     args = parser.parse_args()
     template = read_template(args.distribution_template) if args.distribution_template else None
     output, changes = revise(args.input, args.output, title=args.title, distribution_template=template,
-                              keep_together_tables=args.keep_table_together, no_recipient=args.no_recipient)
+                              keep_together_tables=args.keep_table_together, no_recipient=args.no_recipient,
+                              allow_table_spacing_adjustment=args.allow_table_spacing_adjustment)
     if args.change_report:
         args.change_report.write_text(json.dumps({'output': str(output), 'text_changes': changes}, ensure_ascii=False, indent=2) + '\n')
     print(output)

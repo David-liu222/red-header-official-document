@@ -122,7 +122,7 @@ def parse_block(block):
 def block_issues(doc, title, template=None):
     """Check actual content and formatting even when --execution-layout was omitted."""
     try:
-        block, _ = find_block(doc)
+        block, date = find_block(doc)
         if not block:
             return [{'issue': '缺少落款后印发栏'}]
         actual = [p.text for p in block]
@@ -131,6 +131,8 @@ def block_issues(doc, title, template=None):
     except ValueError as exc:
         return [{'issue': str(exc)}]
     issues = []
+    if date._p.getnext() is not block[0]._p or not on(effective_ppr(date, 'keepNext').get('val')):
+        issues.append({'issue': '落款日期须与版记首段相邻并设置同页，间距用主题段前设置'})
     for i, p in enumerate(block):
         if actual[i] != expected[i]:
             issues.append({'issue': LABELS[i] + '内容或制表位不符'})

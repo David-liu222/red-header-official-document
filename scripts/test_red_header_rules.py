@@ -233,6 +233,65 @@ class HeaderRulesTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, '与本机模板不一致'):
             revise_execution(path, self.root / 'conflict/out.docx', title=TITLE)
 
+    def test_attachment_form_repeated_revision_and_source_checks(self):
+        self.install_test_profile()
+        source = self.custom_source(body=['一、工作要求', '请填写附件。', '附件：示例表'], table=True)
+        doc = Document(source)
+        table = doc.tables[0]
+        table._tbl.tblPr.append(OxmlElement('w:tblpPr'))
+        doc.add_paragraph('附件：')
+        doc.add_paragraph('示例表').runs[0].bold = True
+        contact = doc.add_paragraph('部门：\t联络人：\t电话：')
+        contact.paragraph_format.tab_stops.add_tab_stop(Pt(140))
+        contact._p.addnext(table._tbl)
+        doc.save(source)
+        path = self.apply_custom(source, sign_type='internal')
+        flags = ('--sign-type', 'internal', '--execution-layout', '--attachment-form', '--source', str(source))
+        doc = Document(path)
+        next(p for p in doc.paragraphs if p.text == '请填写附件。').paragraph_format.line_spacing = Pt(26)
+        doc.save(path)
+        for repeat in range(2):
+            path, _ = revise_execution(path, self.root / str(repeat) / 'fixed.docx', title=TITLE,
+                                         allow_table_spacing_adjustment=True)
+            doc = Document(path)
+            body = next(p for p in doc.paragraphs if p.text == '请填写附件。')
+            self.assertEqual(body.paragraph_format.line_spacing, Pt(26))
+            self.assertEqual(doc.paragraphs[-1].text, contact.text)
+            self.assertEqual(len(doc.paragraphs[-1].paragraph_format.tab_stops), 1)
+            self.assertTrue(doc.paragraphs[-3].paragraph_format.page_break_before)
+            self.assertFalse(doc.paragraphs[-2].runs[0].bold)
+            self.assertFalse(doc.tables[0]._tbl.xpath('./w:tblPr/w:tblpPr'))
+            code, report = self.validate(path, *flags, '--allow-table-spacing-adjustment')
+            self.assertEqual(code, 0, self.failures(report))
+            self.assertTrue(any(c['rule'] == '签发人姓名待核' and c['status'] == 'manual'
+                                for c in report['checks']))
+        body.runs[0].text = '请删除附件。'
+        doc.save(path)
+        code, report = self.validate(path, *flags, '--allow-table-spacing-adjustment')
+        self.assertEqual(code, 1)
+        self.assertTrue(any(c['rule'].startswith('随表通知正文') for c in self.failures(report)))
+        body.runs[0].text = '请填写附件。'
+        doc.tables[0].cell(1, 1).paragraphs[0].runs[0].text = '示例变更'
+        doc.save(path)
+        code, report = self.validate(path, *flags, '--allow-table-spacing-adjustment')
+        self.assertEqual(code, 1)
+        self.assertTrue(any(c['rule'].startswith('随文表单') for c in self.failures(report)))
+
+    def test_date_join_and_gap_repair_respect_anchors(self):
+        self.install_test_profile()
+        path, doc = self.generate(sign_type='internal')
+        doc.paragraphs[-4].paragraph_format.keep_with_next = False
+        gap = doc.paragraphs[-3].insert_paragraph_before()
+        doc.save(path)
+        self.assertEqual(self.validate(path, '--sign-type', 'internal')[0], 1)
+        out, _ = revise_execution(path, self.root / 'repaired/out.docx', title=TITLE)
+        self.assertTrue(Document(out).paragraphs[-4].paragraph_format.keep_with_next)
+        self.assertEqual(self.validate(out, '--sign-type', 'internal')[0], 0)
+        gap._p.append(OxmlElement('w:bookmarkStart'))
+        doc.save(path)
+        with self.assertRaisesRegex(ValueError, '受保护'):
+            revise_execution(path, self.root / 'protected/out.docx', title=TITLE)
+
     def test_distribution_precedes_attachment_and_protects_anchors(self):
         self.install_test_profile()
         source = self.custom_source()
