@@ -21,6 +21,8 @@ from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from docx.shared import Mm, Pt, RGBColor
 
+from red_header_distribution import (DISTRIBUTION_GAP_PT, distribution_values, find_block,
+                                     parse_block, read_template, resolve_template)
 from red_header_common import (attachment_start, closing, independent_heading, safe_blank, spacing_issues,
                                ppr_layers, bold_snapshot, mapped_bold, effective_bold, text_runs, furniture, tail_layout,
                                external_document_number)
@@ -42,6 +44,7 @@ SIGNER_LABEL_TRACKING_TWIPS = 140
 SIGNER_RIGHT_INDENT_PT = 68
 DEFAULT_NUMBER_LINE_PT = 27
 PUBLIC_STYLE = "红头公文基准"
+BODY_STYLE = "红头正文四号"
 
 
 def public_style(doc):
@@ -73,6 +76,19 @@ def public_style(doc):
                 tuple(definition(child) for child in node))
     if existing and definition(element) != definition(style._element):
         raise ValueError("原稿已有不同定义的“红头公文基准”样式，不能全局改写同名样式；请在副本上明确处理样式冲突。")
+    # Character indents are based on the paragraph style's font size. A
+    # run-only 14 pt override leaves 2 characters at 22 pt on an 11 pt base.
+    # Use a child style so legacy documents and protected tables keep their base.
+    if BODY_STYLE in doc.styles:
+        body = doc.styles[BODY_STYLE]
+        if (body.type != WD_STYLE_TYPE.PARAGRAPH or body.base_style is None
+                or body.base_style.style_id != style.style_id or body.font.size != Pt(14)
+                or body._element.xpath('./w:pPr/*')):
+            raise ValueError("原稿的红头正文四号样式与正文基准不符，不能覆盖原有定义。")
+    else:
+        body = doc.styles.add_style(BODY_STYLE, WD_STYLE_TYPE.PARAGRAPH)
+        body.base_style = style
+        body.font.size = Pt(14)
     return style
 
 
@@ -88,12 +104,16 @@ def reset_indent(paragraph, chars=0):
     ppr = paragraph._p.get_or_add_pPr()
     for node in list(ppr.findall(qn('w:ind'))):
         ppr.remove(node)
-    ind = OxmlElement('w:ind')
-    for key in ('left', 'right', 'start', 'end', 'leftChars', 'rightChars', 'startChars', 'endChars', 'hanging', 'hangingChars'):
+    ind = ppr.get_or_add_ind()
+    for key in ('left', 'right', 'start', 'end', 'leftChars', 'rightChars', 'startChars', 'endChars'):
         ind.set(qn('w:' + key), '0')
+    # Hanging and first-line indents are mutually exclusive. Even hanging=0
+    # can cancel a positive first-line indent in Word/WPS.
+    if not chars:
+        for key in ('hanging', 'hangingChars'):
+            ind.set(qn('w:' + key), '0')
     ind.set(qn('w:firstLine'), str(round(chars * 280)))
     ind.set(qn('w:firstLineChars'), str(round(chars * 100)))
-    ppr.append(ind)
 
 
 def disable_grid(paragraph):
@@ -154,7 +174,7 @@ def normalize_blank_separators(doc, signature_start):
 
 
 def restore_source_bold(paragraph, snapshot):
-    """Retain source emphasis by character range after title/date reflow."""
+    """Retain non-title emphasis by character range, including normalized dates."""
     from docx.text.run import Run
     mask = mapped_bold(snapshot, paragraph.text)
     offset = 0
@@ -205,10 +225,10 @@ def trim_post_signature_blank_pages(doc):
         node.getparent().remove(node)
 
 
-def trim_recipient_leading_whitespace(paragraph):
-    """Remove padding at each visible line start without rebuilding runs or marks."""
+def trim_line_padding(paragraph):
+    """Strip positioning whitespace without touching tabs in pPr or nested objects."""
     line_start = True
-    for node in list(paragraph._p.iter()):
+    for node in (child for run in text_runs(paragraph) for child in list(run._r)):
         if node.tag == qn('w:t'):
             chars = []
             for char in node.text or '':
@@ -225,6 +245,8 @@ def trim_recipient_leading_whitespace(paragraph):
             node.getparent().remove(node)
         elif node.tag in (qn('w:br'), qn('w:cr')):
             line_start = True
+        elif node.tag in (qn('w:drawing'), qn('w:pict'), qn('w:object')):
+            line_start = False
 
 
 def enable_title_auto_spacing(paragraph):
@@ -259,7 +281,30 @@ def format_issuing_number(paragraph, section):
 
 
 def canonical_title(text: str) -> str:
-    return text.replace("\n", "").replace("\r", "").strip()
+    return "".join(line.lstrip() for line in text.splitlines()).strip()
+
+
+def find_title_paragraphs(paragraphs, title):
+    """Identify the title once, including soft breaks and consecutive title lines."""
+    expected = canonical_title(title)
+    if not expected:
+        return []
+    for first, paragraph in enumerate(paragraphs):
+        value = canonical_title(paragraph.text)
+        if not value or not expected.startswith(value):
+            continue
+        last = first
+        while value != expected and last + 1 < len(paragraphs):
+            if paragraphs[last]._p.getnext() is not paragraphs[last + 1]._p:
+                break
+            line = canonical_title(paragraphs[last + 1].text)
+            if not line or not expected.startswith(value + line):
+                break
+            value += line
+            last += 1
+        if value == expected:
+            return paragraphs[first:last + 1]
+    return []
 
 
 def official_filename(title: str, issuing_number: str) -> str:
@@ -285,7 +330,7 @@ def set_title_lines(paragraph, lines: list[str]):
         raise ValueError("标题行不能为空。")
     if canonical_title("".join(lines)) != canonical_title(paragraph.text):
         raise ValueError("标题换行不得改变原标题文字。")
-    replace_text(paragraph, "\n".join(lines))
+    replace_text(paragraph, "\n".join(line.lstrip() for line in lines))
     paragraph.alignment = WD_ALIGN_PARAGRAPH.CENTER
     paragraph.paragraph_format.keep_with_next = True
     paragraph.paragraph_format.keep_together = True
@@ -294,6 +339,19 @@ def set_title_lines(paragraph, lines: list[str]):
     set_single_spacing(paragraph)
     clear_title_before_after_spacing(paragraph)
     enable_title_auto_spacing(paragraph)
+
+
+def format_title_paragraph(paragraph):
+    """Apply the same title override to first-time generation and existing files."""
+    trim_line_padding(paragraph)
+    paragraph.style = 'Normal'
+    paragraph.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    set_single_spacing(paragraph)
+    clear_title_before_after_spacing(paragraph)
+    enable_title_auto_spacing(paragraph)
+    reset_indent(paragraph)
+    for run in text_runs(paragraph):
+        set_run(run, font=TITLE_FONT, size=22, bold=False, color="000000")
 
 
 def set_east_asia_font(run, name: str):
@@ -359,6 +417,8 @@ def replace_text(paragraph, text: str):
 
 
 def set_spacing(paragraph, *, indent_pt: float | None):
+    if indent_pt:
+        paragraph.style = BODY_STYLE
     clear_old_spacing(paragraph)
     pf = paragraph.paragraph_format
     pf.space_before = Pt(0)
@@ -517,39 +577,51 @@ def add_internal_red_rule(anchor, section):
     return paragraph
 
 
-def add_internal_distribution_block(doc, *, title, copy_to, issue_unit, print_count):
-    if any(p.text.strip().startswith("主题：") for p in doc.paragraphs):
-        raise ValueError("文档已存在内发印发栏，禁止重复添加。")
-    section = doc.sections[-1]
-    usable_width = section.page_width - section.left_margin - section.right_margin
-    values = [
-        f"主题：{canonical_title(title)}",
-        f"抄送：{copy_to.strip().rstrip('：:')}",
-    ]
-    block = []
-    for text in values:
-        paragraph = doc.add_paragraph()
-        use_public_style(paragraph)
-        paragraph.alignment = WD_ALIGN_PARAGRAPH.LEFT
-        paragraph.paragraph_format.first_line_indent = Pt(0)
-        paragraph.paragraph_format.keep_with_next = True
-        paragraph.paragraph_format.keep_together = True
-        set_exact_spacing(paragraph, 17)
-        set_run(paragraph.add_run(text), font=BODY_FONT, size=12, bold=False)
-        block.append(paragraph)
-    paragraph = doc.add_paragraph()
-    use_public_style(paragraph)
-    paragraph.alignment = WD_ALIGN_PARAGRAPH.LEFT
-    paragraph.paragraph_format.first_line_indent = Pt(0)
-    paragraph.paragraph_format.keep_together = True
-    set_exact_spacing(paragraph, 17)
-    paragraph.paragraph_format.tab_stops.add_tab_stop(usable_width, WD_TAB_ALIGNMENT.RIGHT)
-    set_run(paragraph.add_run(f"发文：{issue_unit.strip()}"), font=BODY_FONT, size=12, bold=False)
-    count_text = str(print_count) if print_count is not None else "〔印数待确认〕"
-    set_run(paragraph.add_run(f"\t共印{count_text}份"), font=BODY_FONT, size=12, bold=False)
-    block.append(paragraph)
-    set_paragraph_border(block[0], "top", size="8", space="2")
-    set_paragraph_border(block[-1], "bottom", size="8", space="2")
+def write_distribution_block(doc, title, template, *, allow_existing=False):
+    """Keep the editable block directly after the signature and ahead of attachments."""
+    block, date = find_block(doc)
+    if block and not allow_existing:
+        raise ValueError("文档已有印发栏，请用真实执行修正脚本，禁止重复添加。")
+    if template is None:
+        if not block:
+            raise ValueError("真实执行内发文必须提供已核实的抄送、发文单位和印数或匹配的印发模板。")
+        template = parse_block(block)
+    values = distribution_values(template, title)
+    if date._p.xpath('./w:pPr/w:sectPr | .//w:br[@w:type="page"]'):
+        raise ValueError("落款日期含分页或节设置，须核对印发栏位置。")
+    if not block:
+        anchor = date._p
+        for _ in values:
+            paragraph = doc.add_paragraph()
+            anchor.addnext(paragraph._p)
+            anchor = paragraph._p
+            block.append(paragraph)
+    elif any(p._p.xpath('./*[not(self::w:pPr or self::w:r)] | ./w:pPr/w:sectPr | '
+                        './w:r/*[not(self::w:rPr or self::w:t or self::w:tab)]') for p in block):
+        raise ValueError("原印发栏含对象、批注、书签、域或分页，不能清空后重写。")
+    section = doc.sections[0]
+    width = section.page_width - section.left_margin - section.right_margin
+    for i, (p, value) in enumerate(zip(block, values)):
+        p.clear()
+        old = p._p.pPr
+        if old is not None:
+            p._p.remove(old)
+        use_public_style(p)
+        p.alignment = WD_ALIGN_PARAGRAPH.LEFT
+        set_exact_spacing(p, 17)
+        reset_indent(p)
+        pf = p.paragraph_format
+        pf.keep_together = True
+        pf.keep_with_next = i < 2
+        pf.page_break_before = False
+        if i == 0:
+            pf.space_before = Pt(DISTRIBUTION_GAP_PT)
+            set_paragraph_border(p, 'top', size='8', space='4')
+        if i == 2:
+            pf.tab_stops.add_tab_stop(width, WD_TAB_ALIGNMENT.RIGHT)
+        run = p.add_run(value)
+        set_run(run, font=BODY_FONT, size=12, bold=False, color='000000')
+        p._p.get_or_add_pPr().append(deepcopy(run._r.rPr))
     return block
 
 
@@ -617,12 +689,16 @@ def apply(
     copy_to: str | None = None,
     issue_unit: str | None = None,
     print_count: int | None = None,
+    distribution_template: dict | None = None,
     inspection_material: bool = False,
     blank_document_number: bool = False,
     blank_number_line_pt: float = DEFAULT_NUMBER_LINE_PT,
     signer_label_tracking_twips: int = SIGNER_LABEL_TRACKING_TWIPS,
     signer_right_indent_pt: float = SIGNER_RIGHT_INDENT_PT,
 ):
+    if (sign_type != "internal" or inspection_material) and any(
+            value is not None for value in (distribution_template, copy_to, issue_unit, print_count)):
+        raise ValueError("固定印发模板仅适用于真实执行内发文。")
     if appointment_notice and not inspection_material:
         raise ValueError("任职通知原内容分支仅用于已确认的迎检资料。")
     if no_title and not appointment_notice:
@@ -649,7 +725,6 @@ def apply(
     output_path = output_path.with_name(official_filename(full_title, issuing_number))
     if input_path.resolve() == output_path.resolve():
         raise ValueError("禁止覆盖源文件，请使用不同输出目录。")
-    source_bolds = {p._p: bold_snapshot(p) for p in doc.paragraphs}
     public_style(doc)
     # Normal must supply inherited zero spacing for titles. It may be repaired
     # globally only when no protected table depends on it; otherwise fail safely.
@@ -665,18 +740,15 @@ def apply(
         raise ValueError("文档没有正文段落，无法安全套用红头。")
 
     original_paragraphs = list(doc.paragraphs)
-    title_paragraph = next((p for p in original_paragraphs if p.text.strip() and not furniture(p.text)), None) if no_title else next((p for p in original_paragraphs if p.text.strip() == title), None)
+    title_paragraphs = [] if no_title else find_title_paragraphs(original_paragraphs, full_title)
+    if no_title:
+        title_paragraph = next((p for p in original_paragraphs if p.text.strip() and not furniture(p.text)), None)
+    else:
+        title_paragraph = title_paragraphs[0] if title_paragraphs else None
     if title_paragraph is None:
-        raise ValueError(f"未找到标题段落：{title}")
-    title_paragraphs = [] if no_title else [title_paragraph]
-    for continuation in title_continuations or []:
-        paragraph = next((p for p in original_paragraphs if p.text.strip() == continuation), None)
-        if paragraph is None:
-            raise ValueError(f"未找到标题续行段落：{continuation}")
-        title_paragraphs.append(paragraph)
-    if title_lines and len(title_paragraphs) > 1:
-        snapshots = [source_bolds[p._p] for p in title_paragraphs]
-        source_bolds[title_paragraph._p] = (''.join(s[0] for s in snapshots), [b for s in snapshots for b in s[1]])
+        raise ValueError(f"未找到完整标题或连续的标题续行：{full_title}")
+    # Do not restore direct or inherited source emphasis onto any title line.
+    source_bolds = {p._p: bold_snapshot(p) for p in original_paragraphs if p not in title_paragraphs}
 
     # Replace only recognized leading furniture. Unknown leading content or
     # embedded objects must be handled explicitly, not silently destroyed.
@@ -746,8 +818,6 @@ def apply(
     number_paragraph = add_before(title_paragraph, code_text, size=14, font=HEADER_FONT, bold=False, color=None, border=True, line_spacing=number_line_pt)
     format_issuing_number(number_paragraph, section)
     if sign_type == "internal" and not inspection_material:
-        if not copy_to or not issue_unit:
-            raise ValueError("内发文必须提供 copy_to（抄送）和 issue_unit（发文单位）。")
         remove_paragraph_border(number_paragraph, "bottom")
         add_internal_signatory(title_paragraph, section, signer,
                                label_tracking_twips=signer_label_tracking_twips,
@@ -761,16 +831,9 @@ def apply(
     # The approved 24-number template uses Normal (正文文本) rather than the
     # source document's Heading 3 style. Heading 3 makes WPS show 自动 here.
     for paragraph in title_paragraphs:
-        paragraph.style = doc.styles["Normal"]
-        paragraph.alignment = WD_ALIGN_PARAGRAPH.CENTER
-        set_single_spacing(paragraph)
-        clear_title_before_after_spacing(paragraph)
-        enable_title_auto_spacing(paragraph)
-        reset_indent(paragraph)
+        format_title_paragraph(paragraph)
         if spacing_issues(paragraph, single=True):
             raise ValueError("标题Normal样式继承的间距不符合0行/单倍要求；不得全局改样式而影响业务表格，请在参考副本中校准。")
-        for run in text_runs(paragraph):
-            set_run(run, font=TITLE_FONT, size=22, bold=False)
 
     recipient = None if no_recipient else next(
         (p for p in original_paragraphs if p not in title_paragraphs and p.text.strip()),
@@ -806,6 +869,8 @@ def apply(
             normalize_signature(paragraph, section, company_text)
             paragraph.paragraph_format.keep_with_next = not bool(re.fullmatch(r"\d{4}年\d{1,2}月\d{1,2}日", text))
             continue
+        if text:
+            trim_line_padding(paragraph)
         paragraph.alignment = WD_ALIGN_PARAGRAPH.LEFT
         indent = None if paragraph is recipient else 28
         set_spacing(paragraph, indent_pt=indent)
@@ -816,7 +881,6 @@ def apply(
 
     # Main recipient is top-aligned; keep its text intact and remove accidental leading spaces.
     if recipient is not None:
-        trim_recipient_leading_whitespace(recipient)
         recipient.alignment = WD_ALIGN_PARAGRAPH.LEFT
         set_spacing(recipient, indent_pt=None)
         for run in text_runs(recipient):
@@ -824,31 +888,30 @@ def apply(
 
     if title_lines:
         for continuation in title_paragraphs[1:]:
-            if continuation._p.xpath('.//w:commentRangeStart | .//w:commentRangeEnd | .//w:commentReference'):
-                raise ValueError("标题续行含批注，须先明确保留范围，不能直接删除该段。")
+            if continuation._p.xpath('.//w:commentRangeStart | .//w:commentRangeEnd | .//w:commentReference | '
+                                     './/w:bookmarkStart | .//w:bookmarkEnd | .//w:drawing | .//w:pict | .//w:object | '
+                                     './/w:fldChar | .//w:instrText | .//w:hyperlink | ./w:pPr/w:sectPr | '
+                                     './/w:br[@w:type="page"]'):
+                raise ValueError("标题续行含批注、书签、对象或分页设置，须明确保留范围，不能直接删除该段。")
             remove_paragraph(continuation)
         replace_text(title_paragraph, full_title)
         set_title_lines(title_paragraph, title_lines)
     normalize_blank_separators(doc, original_paragraphs[signature_start] if signature_start is not None else None)
     if sign_type == "internal" and not inspection_material:
-        add_internal_distribution_block(
-            doc,
-            title=full_title,
-            copy_to=copy_to,
-            issue_unit=issue_unit,
-            print_count=print_count,
-        )
+        template = resolve_template(recipient.text if recipient is not None else None,
+                                    distribution_template, copy_to=copy_to, issue_unit=issue_unit,
+                                    print_count=print_count)
+        write_distribution_block(doc, full_title, template)
     trim_post_signature_blank_pages(doc)
     for paragraph in doc.paragraphs:
         if paragraph._p in source_bolds:
             restore_source_bold(paragraph, source_bolds[paragraph._p])
     # Newline formatting in WPS also reads the paragraph marker's rPr.
     for paragraph in doc.paragraphs:
-        first = next((r for r in paragraph.runs if r.text.strip()), None)
+        first = next((r for r in text_runs(paragraph) if r.text.strip()), None)
         if first is not None and first._r.rPr is not None:
             ppr = paragraph._p.get_or_add_pPr()
-            old = ppr.find(qn('w:rPr'))
-            if old is not None:
+            for old in list(ppr.findall(qn('w:rPr'))):
                 ppr.remove(old)
             ppr.append(deepcopy(first._r.rPr))
     doc.core_properties.title = full_title
@@ -880,9 +943,10 @@ def main():
     parser.add_argument("--sign-type", choices=("external", "internal"), default="external")
     parser.add_argument("--inspection-material", action="store_true", help="迎检内发文：不设签发人及末尾印发栏，不要求抄送/印数")
     parser.add_argument("--signer", default="", help="内发文签发人姓名；未知时保留空白签发栏")
+    parser.add_argument("--distribution-template", type=Path, help="真实执行内发文的印发模板JSON，与单项字段互斥")
     parser.add_argument("--copy-to", help="内发文印发栏中的抄送范围")
     parser.add_argument("--issue-unit", help="内发文印发栏中的发文单位")
-    parser.add_argument("--print-count", type=int, help="内发文印发份数；未提供时保留〔印数待确认〕")
+    parser.add_argument("--print-count", type=int, help="内发文已核实的正整数份数")
     args = parser.parse_args()
     if args.input.resolve() == args.output.resolve():
         raise SystemExit("禁止覆盖源文件，请指定新的输出路径。")
@@ -906,6 +970,7 @@ def main():
         copy_to=args.copy_to,
         issue_unit=args.issue_unit,
         print_count=args.print_count,
+        distribution_template=read_template(args.distribution_template) if args.distribution_template else None,
         inspection_material=args.inspection_material,
     )
     print(output)

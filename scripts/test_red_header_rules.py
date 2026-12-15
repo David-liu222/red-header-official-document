@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Synthetic regression checks; never load business documents or employee data."""
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from docx import Document
 from docx.enum.text import WD_ALIGN_PARAGRAPH
@@ -29,6 +31,10 @@ class HeaderRulesTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
+        # Isolate the generator and validator subprocesses from real user templates.
+        home = patch.dict(os.environ, {'HOME': str(self.root)})
+        home.start()
+        self.addCleanup(home.stop)
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -104,12 +110,194 @@ class HeaderRulesTest(unittest.TestCase):
         self.assertIn("共印1份", text)
         self.check_alignment(doc)
 
-    def test_missing_print_count_stays_unconfirmed(self):
-        _, doc = self.generate(sign_type="internal", copy_to="测试范围", issue_unit="测试单位")
-        self.assertIn("共印〔印数待确认〕份", "\n".join(p.text for p in doc.paragraphs))
+    def test_missing_print_count_never_becomes_a_placeholder(self):
+        with self.assertRaisesRegex(ValueError, "正整数"):
+            self.generate(sign_type="internal", copy_to="测试范围", issue_unit="测试单位")
+
+    def install_test_profile(self, scope='公司各部门：'):
+        data = {'match_recipient': scope, 'copy_to': '测试处、大饭铺煤矿测试科',
+                'issue_unit': '示例办公室', 'print_count': 3}
+        path = self.root / '.config/red-header-official-document/distribution.json'
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(data, ensure_ascii=False), encoding='utf-8')
+        return path
+
+    def test_matching_local_distribution_is_editable_and_does_not_require_a_mine_signature(self):
+        self.install_test_profile('公司各部门')
+        output, doc = self.generate(sign_type='internal')
+        block = doc.paragraphs[-3:]
+        self.assertEqual([p.text for p in block], ['主题：' + TITLE, '抄送：测试处、大饭铺煤矿测试科',
+                                                  '发文：示例办公室\t共印3份'])
+        self.assertEqual(len(doc.tables), 0)
+        self.assertTrue(block[0]._p.xpath('./w:pPr/w:pBdr/w:top[@w:color="000000"]'))
+        self.assertFalse(block[-1]._p.xpath('./w:pPr/w:pBdr'))
+        self.assertTrue(block[-1]._p.xpath('./w:pPr/w:tabs/w:tab[@w:val="right"]'))
+        for p in block:
+            self.assertEqual(p.runs[0].font.size, Pt(12))
+            self.assertEqual(p.paragraph_format.line_spacing, Pt(17))
+        code, report = self.validate(output, '--sign-type', 'internal')
+        self.assertEqual(code, 0, self.failures(report))
+        self.assertTrue(any(c['rule'].startswith('印发栏与已核实') and c['status'] == 'pass' for c in report['checks']))
+
+    def test_scope_and_purpose_limit_automatic_distribution(self):
+        self.install_test_profile('仅限测试组：')
+        for params in ({}, {'no_recipient': True}):
+            with self.assertRaisesRegex(ValueError, '必须提供'):
+                self.generate(sign_type='internal', **params)
+        self.install_test_profile()
+        for params in ({'sign_type': 'internal', 'inspection_material': True}, {'sign_type': 'external'}):
+            _, doc = self.generate(**params)
+            self.assertFalse(any('抄送：' in p.text for p in doc.paragraphs))
+        with self.assertRaisesRegex(ValueError, '仅适用于'):
+            self.generate(sign_type='internal', inspection_material=True, distribution_template={})
+
+    def test_explicit_values_override_local_profile_as_a_complete_set(self):
+        self.install_test_profile()
+        values = {'copy_to': '另行确认的范围', 'issue_unit': '另一单位', 'print_count': 7}
+        output, doc = self.generate(sign_type='internal', **values)
+        self.assertEqual(doc.paragraphs[-1].text, '发文：另一单位\t共印7份')
+        self.assertEqual(self.validate(output, '--sign-type', 'internal')[0], 1)
+        code, report = self.validate(output, '--sign-type', 'internal', '--copy-to', values['copy_to'],
+                                     '--issue-unit', values['issue_unit'], '--print-count', '7')
+        self.assertEqual(code, 0, self.failures(report))
+        with self.assertRaisesRegex(ValueError, '同时传入'):
+            self.generate(sign_type='internal', distribution_template=values, **values)
+
+    def test_explicit_template_checked_even_without_execution_layout(self):
+        path = self.install_test_profile('另一个主送：')
+        source = self.source()
+        script = str(Path(__file__).with_name('apply_red_header_docx.py'))
+        result = subprocess.run([sys.executable, script, str(source), str(self.root / 'draft.docx'),
+                                 '--title', TITLE, '--issuing-number', NUMBER, '--sign-type', 'internal',
+                                 '--distribution-template', str(path)], check=True, capture_output=True, text=True)
+        output = Path(result.stdout.strip())
+        args = ('--sign-type', 'internal', '--distribution-template', str(path))
+        code, report = self.validate(output, *args)
+        self.assertEqual(code, 0, self.failures(report))
+        for defect in ('subject', 'copy_to', 'count', 'tabs', 'bottom', 'top', 'font', 'keep', 'order'):
+            with self.subTest(defect=defect):
+                doc = Document(output)
+                first, middle, last = doc.paragraphs[-3:]
+                if defect == 'subject':
+                    first.runs[0].text = '主题：旧标题'
+                if defect == 'copy_to':
+                    middle.runs[0].text = '抄送：其他部门'
+                if defect == 'count':
+                    last.runs[0].text = '发文：示例办公室\t共印5份'
+                if defect == 'tabs':
+                    last.paragraph_format.tab_stops.clear_all()
+                if defect == 'bottom':
+                    set_paragraph_border(last, 'bottom')
+                if defect == 'top':
+                    set_paragraph_border(first, 'top', color='FF0000')
+                if defect == 'font':
+                    middle.runs[0].font.size = Pt(14)
+                if defect == 'keep':
+                    middle.paragraph_format.keep_with_next = False
+                if defect == 'order':
+                    last._p.addnext(middle._p)
+                altered = self.root / defect / output.name
+                altered.parent.mkdir()
+                doc.save(altered)
+                code, report = self.validate(altered, *args)
+                self.assertEqual(code, 1)
+                self.assertTrue(any(c['rule'].startswith('内发印发栏') for c in self.failures(report)))
+
+    def test_invalid_fields_never_enter_a_document(self):
+        values = {'copy_to': '测试组', 'issue_unit': '测试单位', 'print_count': 2}
+        for key, bad in [('copy_to', '〔抄送待确认〕'), ('copy_to', None), ('issue_unit', '待定'),
+                         ('issue_unit', '发文：重复标签'), ('print_count', 0), ('print_count', True),
+                         ('print_count', '〔印数待确认〕')]:
+            with self.subTest(key=key, value=bad), self.assertRaises(ValueError):
+                self.generate(sign_type='internal', distribution_template={**values, key: bad})
+        path, doc = self.generate(sign_type='internal', **values)
+        doc.paragraphs[-2].runs[0].text = '抄送：〔抄送待确认〕'
+        doc.save(path)
+        self.assertEqual(self.validate(path, '--sign-type', 'internal')[0], 1)
+
+    def test_revision_repairs_placeholder_block_but_does_not_overwrite_confirmed_values(self):
+        self.install_test_profile()
+        path, doc = self.generate(sign_type='internal')
+        doc.paragraphs[-2].text = '抄送：〔抄送待确认〕'
+        doc.paragraphs[-1].text = '发文：〔发文单位待确认〕\t共印〔印数待确认〕份'
+        set_paragraph_border(doc.paragraphs[-1], 'bottom')
+        doc.save(path)
+        before = path.read_bytes()
+        out, _ = revise_execution(path, self.root / 'fixed/out.docx', title=TITLE)
+        self.assertEqual(before, path.read_bytes())
+        self.assertEqual(Document(out).paragraphs[-1].text, '发文：示例办公室\t共印3份')
+        code, report = self.validate(out, '--sign-type', 'internal', '--execution-layout', '--source', str(path))
+        self.assertEqual(code, 0, self.failures(report))
+        doc.paragraphs[-2].text = '抄送：原稿已明确的其他范围'
+        doc.save(path)
+        with self.assertRaisesRegex(ValueError, '与本机模板不一致'):
+            revise_execution(path, self.root / 'conflict/out.docx', title=TITLE)
+
+    def test_distribution_precedes_attachment_and_protects_anchors(self):
+        self.install_test_profile()
+        source = self.custom_source()
+        doc = Document(source)
+        doc.add_paragraph('附件：测试附件')
+        doc.save(source)
+        path = self.apply_custom(source, sign_type='internal')
+        doc = Document(path)
+        self.assertEqual(doc.paragraphs[-1].text, '附件：测试附件')
+        self.assertTrue(doc.paragraphs[-2].text.endswith('共印3份'))
+        doc.paragraphs[-3]._p.append(OxmlElement('w:bookmarkStart'))
+        doc.save(path)
+        with self.assertRaisesRegex(ValueError, '书签'):
+            revise_execution(path, self.root / 'protected/out.docx', title=TITLE)
+
+    def test_character_indent_depends_on_paragraph_style_size(self):
+        source = self.custom_source(table=True)
+        doc = Document(source)
+        doc.styles['Normal'].font.size = Pt(11)
+        doc.save(source)
+        output = self.apply_custom(source)
+        doc = Document(output)
+        p = next(p for p in doc.paragraphs if p.text.startswith('一、'))
+        self.assertEqual(p.style.font.size, Pt(14))
+        self.assertEqual(doc.styles['Normal'].font.size, Pt(11))
+        self.assertEqual(doc.tables[0]._tbl.xml, Document(source).tables[0]._tbl.xml)
+        p.style.font.size = Pt(11)
+        doc.save(output)
+        code, report = self.validate(output)
+        self.assertEqual(code, 1)
+        self.assertTrue(any('首行缩进2字符' in c['rule'] for c in self.failures(report)))
+
+    def test_revision_preserves_existing_verified_values_without_a_local_match(self):
+        output, doc = self.generate(sign_type='internal', copy_to='原有范围', issue_unit='原有部门', print_count=8)
+        doc.paragraphs[-1].text = '发文：原有部门            共印8份'
+        doc.save(output)
+        out, _ = revise_execution(output, self.root / 'fixed/out.docx', title=TITLE)
+        self.assertEqual([p.text for p in Document(out).paragraphs[-3:]],
+                         ['主题：' + TITLE, '抄送：原有范围', '发文：原有部门\t共印8份'])
+
+    def test_block_anchor_ignores_body_dates_and_subjects(self):
+        self.install_test_profile()
+        source = self.custom_source(body=['主题：本段属于正文。', '2026年8月2日', '以上日期为示例。'])
+        output = self.apply_custom(source, sign_type='internal')
+        doc = Document(output)
+        self.assertEqual(doc.paragraphs[-4].text, '2026年9月1日')
+        self.assertEqual(doc.paragraphs[-3].text, '主题：' + TITLE)
+        self.assert_body_indent(next(p for p in doc.paragraphs if p.text.startswith('主题：本段')))
+
+    def test_duplicate_block_and_hidden_distribution_cannot_be_rewritten(self):
+        self.install_test_profile()
+        output, doc = self.generate(sign_type='internal')
+        doc.add_paragraph('抄送：另一范围')
+        doc.save(output)
+        with self.assertRaisesRegex(ValueError, '唯一'):
+            revise_execution(output, self.root / 'fixed/out.docx', title=TITLE)
+        source = self.custom_source()
+        doc = Document(source)
+        doc.add_table(rows=1, cols=1).cell(0, 0).text = '抄送：另一范围'
+        doc.save(source)
+        with self.assertRaisesRegex(ValueError, '表格或文本框'):
+            self.apply_custom(source, sign_type='internal')
 
     def test_signer_sample_override_generates_and_validates(self):
-        output, doc = self.generate(sign_type="internal", copy_to="测试范围", issue_unit="测试单位",
+        output, doc = self.generate(sign_type="internal", copy_to="测试范围", issue_unit="测试单位", print_count=2,
                                     signer_label_tracking_twips=100, signer_right_indent_pt=80)
         signer = next(p for p in doc.paragraphs if p.text.startswith("签发人："))
         self.assertEqual(signer.paragraph_format.right_indent, Pt(80))
@@ -176,7 +364,7 @@ class HeaderRulesTest(unittest.TestCase):
     def test_requested_blank_number_line_is_empty(self):
         output, doc = self.generate(sign_type="internal", issuing_number="",
                                     blank_document_number=True, blank_number_line_pt=19,
-                                    copy_to="测试范围", issue_unit="测试单位")
+                                    copy_to="测试范围", issue_unit="测试单位", print_count=2)
         self.assertTrue(output.name.startswith("〔发文字号待补〕："))
         self.assertEqual(doc.paragraphs[2].text, "")
         self.assertEqual(doc.paragraphs[2].paragraph_format.line_spacing, Pt(19))
@@ -527,7 +715,20 @@ class HeaderRulesTest(unittest.TestCase):
         body = next(p for p in Document(output).paragraphs if p.text == '原样保留本条。')
         self.assertFalse(effective_bold(body.runs[0]))
 
-    def test_title_reflow_preserves_partial_source_bold(self):
+    def assert_plain_title(self, p):
+        self.assertEqual(p.alignment, WD_ALIGN_PARAGRAPH.CENTER)
+        self.assertEqual(p.style.name, 'Normal')
+        self.assertFalse(any(effective_bold(r) for r in text_runs(p) if r.text.strip()))
+        markers = p._p.xpath('./w:pPr/w:rPr')
+        self.assertEqual(len(markers), 1)
+        for rpr in markers + [r._r.rPr for r in text_runs(p) if r.text.strip()]:
+            self.assertEqual(rpr.find(qn('w:rFonts')).get(qn('w:eastAsia')), '黑体')
+            for tag in ('sz', 'szCs'):
+                self.assertEqual(rpr.find(qn('w:' + tag)).get(qn('w:val')), '44')
+            for tag in ('b', 'bCs'):
+                self.assertIn(rpr.find(qn('w:' + tag)).get(qn('w:val')), ('0', 'false', 'off'))
+
+    def test_title_reflow_removes_only_title_emphasis(self):
         source = self.custom_source()
         doc = Document(source)
         p = doc.paragraphs[0]
@@ -540,9 +741,113 @@ class HeaderRulesTest(unittest.TestCase):
         p = next(p for p in Document(output).paragraphs if p.text.replace('\n', '') == TITLE)
         value, weights, _ = compact_snapshot(bold_snapshot(p))
         self.assertEqual(value, TITLE)
-        self.assertEqual(weights, [False] * 2 + [True] * 4 + [False] * 3)
+        self.assertEqual(weights, [False] * len(TITLE))
+        self.assert_plain_title(p)
         code, report = self.validate(output, '--source', str(source))
         self.assertEqual(code, 0, self.failures(report))
+
+    def test_multiline_title_override_excludes_body_with_identical_text(self):
+        source = self.custom_source(body=[TITLE])
+        doc = Document(source)
+        p = doc.paragraphs[0]
+        p.text = '\t关于测试事项'
+        p.style = 'Heading 1'
+        doc.paragraphs[1].insert_paragraph_before('\u3000的通知').runs[0].bold = True
+        doc.paragraphs[3].runs[0].bold = True
+        doc.save(source)
+        output = apply(source, self.root / 'two-lines/out.docx', title='关于测试事项',
+                       title_continuations=['的通知'], issuing_number=NUMBER)
+        result = Document(output)
+        for text in ('关于测试事项', '的通知'):
+            self.assert_plain_title(next(p for p in result.paragraphs if p.text == text))
+        body = next(p for p in result.paragraphs if p.text == TITLE)
+        self.assertTrue(effective_bold(body.runs[0]))
+        self.assert_body_indent(body)
+        code, report = self.validate(output, '--source', str(source))
+        self.assertEqual(code, 0, self.failures(report))
+
+    def test_title_format_errors_fail_even_without_source(self):
+        for defect in ('b', 'bCs', 'mark-b', 'mark-bCs', 'inherited', 'padding', 'alignment', 'size', 'font'):
+            with self.subTest(defect=defect):
+                output = self.apply_custom(self.custom_source())
+                doc = Document(output)
+                p = next(p for p in doc.paragraphs if p.text == TITLE)
+                run = p.runs[0]
+                if defect == 'inherited':
+                    run.bold = None
+                    p.style.font.bold = True
+                    self.assertTrue(effective_bold(run))
+                elif defect == 'padding':
+                    run.text = '关于测试事项\n\u3000的通知'
+                elif defect == 'alignment':
+                    p.alignment = WD_ALIGN_PARAGRAPH.LEFT
+                elif defect == 'size':
+                    run.font.size = Pt(20)
+                elif defect == 'font':
+                    run._r.rPr.rFonts.set(qn('w:eastAsia'), '宋体')
+                else:
+                    rpr = p._p.xpath('./w:pPr/w:rPr')[0] if defect.startswith('mark-') else run._r.rPr
+                    rpr.find(qn('w:' + defect.split('-')[-1])).set(qn('w:val'), '1')
+                doc.save(output)
+                code, report = self.validate(output)
+                self.assertEqual(code, 1)
+                self.assertTrue(any(c['rule'].startswith('标题黑体二号') for c in self.failures(report)),
+                                self.failures(report))
+
+    def assert_body_indent(self, p):
+        nodes = p._p.xpath('./w:pPr/w:ind')
+        self.assertEqual(len(nodes), 1)
+        ind = nodes[0]
+        self.assertEqual(ind.get(qn('w:firstLineChars')), '200')
+        self.assertEqual(ind.get(qn('w:firstLine')), '560')
+        for attr in ('hanging', 'hangingChars'):
+            self.assertIsNone(ind.get(qn('w:' + attr)))
+        for attr in ('start', 'end', 'left', 'right', 'startChars', 'endChars', 'leftChars', 'rightChars'):
+            self.assertEqual(ind.get(qn('w:' + attr), '0'), '0')
+
+    def test_real_first_line_indent_for_body_headings_and_items(self):
+        lines = ['《示例》已通过。\n续行顶格。', '一、工作要求', '（一）具体如下：', '1.按要求办理。']
+        source = self.custom_source(body=['\t \u3000' + x.replace('\n', '\n\u3000\t') for x in lines])
+        doc = Document(source)
+        for p in doc.paragraphs[2:6]:
+            p.paragraph_format.left_indent = Pt(28)
+            p.paragraph_format.first_line_indent = Pt(-28)
+        doc.save(source)
+        output = self.apply_custom(source)
+        result = Document(output)
+        for text in lines:
+            self.assert_body_indent(next(p for p in result.paragraphs if p.text == text))
+        self.assertFalse(recipient_layout_issues(next(p for p in result.paragraphs if p.text == '公司各部门：')))
+        code, report = self.validate(output, '--source', str(source))
+        self.assertEqual(code, 0, self.failures(report))
+
+    def test_body_indent_missing_conflicting_or_manually_padded_is_rejected(self):
+        intro, heading, item = lines = ['《示例》已通过。', '一、工作要求', '（一）按要求办理。']
+        defects = [
+            (intro, 'hanging', '0'), (heading, 'hangingChars', '0'), (item, 'inherited', '0'),
+            (intro, 'firstLine', None), (heading, 'firstLineChars', None), (item, 'firstLine', '0'),
+            (intro, 'firstLineChars', '100'), (heading, 'startChars', '200'),
+            (intro, 'padding', '  '), (heading, 'padding', '\u3000'), (item, 'padding', '\t'),
+        ]
+        for text, key, value in defects:
+            with self.subTest(key=key, value=value, text=text):
+                output = self.apply_custom(self.custom_source(body=lines))
+                doc = Document(output)
+                p = next(p for p in doc.paragraphs if p.text == text)
+                ind = p._p.pPr.find(qn('w:ind'))
+                if key == 'padding':
+                    p.runs[0].text = value + p.text
+                elif key == 'inherited':
+                    p.style.base_style._element.pPr.find(qn('w:ind')).set(qn('w:hangingChars'), value)
+                elif value is None:
+                    del ind.attrib[qn('w:' + key)]
+                else:
+                    ind.set(qn('w:' + key), value)
+                doc.save(output)
+                code, report = self.validate(output)
+                self.assertEqual(code, 1)
+                self.assertTrue(any('首行缩进2字符' in c['rule'] for c in self.failures(report)),
+                                self.failures(report))
 
     def test_signature_date_normalization_preserves_emphasis(self):
         source = self.custom_source()
@@ -1022,6 +1327,46 @@ class HeaderRulesTest(unittest.TestCase):
         self.assertIn('四、原有独立标题', [p.text for p in doc.paragraphs])
         self.assertFalse(execution_issues(doc, TITLE))
         self.assertTrue(changes)
+
+    def test_revision_corrects_bold_title_and_keeps_recipient_flush_left(self):
+        source = self.custom_source(body=['\t一、工作要求', '  本条按原内容办理。'])
+        doc = Document(source)
+        title, recipient = doc.paragraphs[:2]
+        title.insert_paragraph_before(NUMBER)
+        title.text = '\u3000关于测试事项\n\t的通知'
+        title.runs[0].bold = True
+        recipient.text = '\t公司各部门：'
+        recipient.paragraph_format.first_line_indent = Pt(28)
+        doc.save(source)
+        output, _ = revise_execution(source, self.root / 'revised/out.docx', title=TITLE)
+        doc = Document(output)
+        self.assert_plain_title(next(p for p in doc.paragraphs if p.text == '关于测试事项\n的通知'))
+        recipient = next(p for p in doc.paragraphs if p.text == '公司各部门：')
+        self.assertFalse(recipient_layout_issues(recipient))
+        self.assertTrue(effective_bold(recipient.runs[0]))
+        for text in ('一、工作要求', '本条按原内容办理。'):
+            self.assert_body_indent(next(p for p in doc.paragraphs if p.text == text))
+        self.assertFalse(execution_issues(doc, TITLE))
+        recipient.paragraph_format.first_line_indent = Pt(28)
+        self.assertTrue(any('主送' in e['issue'] for e in execution_issues(doc, TITLE)))
+
+    def test_revision_no_recipient_keeps_intro_with_colon_indented(self):
+        intro = '现将有关事项通知如下：'
+        source = self.custom_source(body=[intro, '一、工作要求', '请按要求办理。'], no_recipient=True)
+        doc = Document(source)
+        doc.paragraphs[0].insert_paragraph_before(NUMBER)
+        doc.save(source)
+        result = subprocess.run([sys.executable, str(Path(__file__).with_name('revise_internal_execution_docx.py')),
+                                 str(source), str(self.root / 'revised/out.docx'), '--title', TITLE, '--no-recipient'],
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        out = Document(result.stdout.strip())
+        first_body = next(p for p in out.paragraphs if p.text == intro)
+        self.assert_body_indent(first_body)
+        self.assertFalse(effective_bold(first_body.runs[0]))
+        self.assertFalse(execution_issues(out, TITLE, no_recipient=True))
+        first_body._p.pPr.find(qn('w:ind')).set(qn('w:hangingChars'), '0')
+        self.assertTrue(any('缩进' in e['issue'] for e in execution_issues(out, TITLE, no_recipient=True)))
 
     def test_execution_checker_detects_table_style_and_heading_regressions(self):
         output, _ = revise_execution(self.execution_source(), self.root / 'execution/out.docx', title=TITLE)

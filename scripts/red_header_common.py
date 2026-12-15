@@ -268,21 +268,29 @@ def spacing_issues(paragraph, *, line_pt=None, single=False):
 def indent_issues(paragraph, *, chars):
     attrs = effective_ppr(paragraph, 'ind')
     issues = {}
-    for key in ('left', 'right', 'start', 'end', 'leftChars', 'rightChars', 'startChars', 'endChars', 'hanging', 'hangingChars'):
+    for key in ('left', 'right', 'start', 'end', 'leftChars', 'rightChars', 'startChars', 'endChars'):
         if float(attrs.get(key, '0')) != 0:
             issues[key] = attrs[key]
-    actual = float(attrs['firstLineChars']) / 100 if 'firstLineChars' in attrs else float(attrs.get('firstLine', '0')) / 280
-    if abs(actual - chars) > 0.05:
-        issues['first_line_chars'] = actual
+    for key in ('hanging', 'hangingChars'):
+        if key in attrs and (chars or float(attrs[key]) != 0):
+            issues[key] = attrs[key]
+    # Verify both character units and the 14 pt per character fallback. A
+    # correct firstLineChars alone can conceal an ineffective twip indent.
+    for key, unit in (('firstLineChars', 100), ('firstLine', 280)):
+        if float(attrs.get(key, '0')) != chars * unit:
+            issues[key] = {'actual': attrs.get(key), 'expected': chars * unit}
+    if chars:
+        style_size = next((n.get(qn('w:val')) for layer in style_chain(paragraph.style)
+                           for n in layer.xpath('./w:rPr/w:sz')), None)
+        if style_size != '28':
+            issues['paragraph_style_size_half_points'] = {'actual': style_size, 'expected': 28}
+    if chars and re.search(r'(^|[\r\n])[^\S\r\n]+', paragraph.text):
+        issues['manual_leading_whitespace'] = True
     return issues
 
 
 def recipient_layout_issues(paragraph):
     issues = indent_issues(paragraph, chars=0)
-    attrs = effective_ppr(paragraph, 'ind')
-    for key in ('firstLine', 'firstLineChars', 'hanging', 'hangingChars'):
-        if float(attrs.get(key, '0')) != 0:
-            issues[key] = attrs[key]
     alignment = effective_ppr(paragraph, 'jc').get('val', 'left')
     if alignment not in ('left', 'start'):
         issues['alignment'] = alignment
@@ -337,4 +345,24 @@ def run_format_issues(run, *, font, size, bold, color=None):
         issues['complex_bold'] = cs_bold
     if color and effective_run(run, 'color').get('val') != color:
         issues['color'] = effective_run(run, 'color').get('val')
+    return issues
+
+
+def title_format_issues(paragraph):
+    """Check actual title weight regardless of the source document's emphasis."""
+    issues = {}
+    alignment = effective_ppr(paragraph, 'jc').get('val', 'left')
+    if alignment != 'center':
+        issues['alignment'] = alignment
+    if re.search(r'(^|[\r\n])[^\S\r\n]+', paragraph.text):
+        issues['manual_leading_whitespace'] = True
+    for run in text_runs(paragraph):
+        if not run.text.strip():
+            continue
+        problem = run_format_issues(run, font='黑体', size=22, bold=False)
+        if problem:
+            issues.setdefault('runs', []).append({'text': run.text[:30], **problem})
+    for node in paragraph._p.xpath('./w:pPr/w:rPr/w:b | ./w:pPr/w:rPr/w:bCs'):
+        if on(node.get(qn('w:val'), '1')):
+            issues['paragraph_marker_bold'] = True
     return issues

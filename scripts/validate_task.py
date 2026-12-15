@@ -103,11 +103,16 @@ def main() -> int:
     if appointment is True:
         if not inspection:
             errors.append('任职通知原内容分支须先确认迎检用途')
-        notes.append('任职迎检通知保留原内容和原有加粗，不强制一、序号或新增标题；校验传 --source 原稿副本')
+        notes.append('任职迎检通知保留原内容和正文原有加粗，不强制一、序号或新增标题；校验传 --source 原稿副本')
     if no_title is True:
         if appointment is not True:
             errors.append('noTitle 只用于任职类迎检原稿无标题分支')
         notes.append('原稿无正文标题：--title仅作文件名标签；生成和校验均传 --no-title')
+    if not no_title:
+        notes.append('公文大标题和续行黑体二号、居中、不加粗，覆盖原稿标题加粗')
+    notes.append('正文、独立小标题和条目首行缩进两个四号字，续行顶格，清除手工空白及悬挂属性')
+    if sign_type == 'internal' and not inspection:
+        notes.append('印发栏按同主送范围的本机配置或本次核实模板处理。主题上方一条黑线，发文和共印同一行。落款单位不能代替发文部门，禁止占位文字')
     notes.append('主送单位顶格、零缩进且每行开头无定位空格；完整渲染后传--page-images检查全篇空白页，未完成不得声称已满足')
     output_mode = value(payload, "outputMode") or value(red, "output_mode") or "docxOnly"
     if output_mode == "docxPdf":

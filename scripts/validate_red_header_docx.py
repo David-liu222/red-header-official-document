@@ -21,11 +21,12 @@ from apply_red_header_docx import (
     RED_LINE_WIDTH_PT,
     SIGNER_LABEL_TRACKING_TWIPS,
     SIGNER_RIGHT_INDENT_PT,
-    canonical_title,
+    find_title_paragraphs,
     official_filename,
 )
+from red_header_distribution import block_issues, find_block, read_template, resolve_template
 from red_header_common import (attachment_start, closing, independent_heading, numbered_level,
-                               safe_blank, spacing_issues, indent_issues, run_format_issues,
+                               safe_blank, spacing_issues, indent_issues, run_format_issues, title_format_issues,
                                effective_ppr, on, source_bold_map, text_runs, effective_bold, tail_layout,
                                external_document_number, recipient_layout_issues, rendered_page_content)
 
@@ -139,11 +140,15 @@ def main():
     parser.add_argument('--page-images', type=Path, help='最终DOCX完整渲染PNG目录；逐页检测正文区域空白，不能用局部截图代替')
     parser.add_argument('--execution-layout', action='store_true', help='真实执行内发文：表头居中加粗、仿宋小四固定22磅及序号/标点专项检查')
     parser.add_argument('--distribution-template', type=Path, help='用户已确认的固定印发栏JSON；仅真实执行内发文适用')
+    parser.add_argument('--copy-to', help='已确认的抄送范围，与生成时一致')
+    parser.add_argument('--issue-unit', help='印发栏发文单位，与生成时一致')
+    parser.add_argument('--print-count', type=int, help='已确认的共印份数')
     parser.add_argument('--keep-table-together', type=int, action='append', default=[], help='与真实执行修正同步：已渲染确认可整页容纳的表格序号')
     args = parser.parse_args()
     if args.execution_layout:
         from revise_internal_execution_docx import subheading
-    if (args.execution_layout or args.distribution_template or args.keep_table_together) and (args.sign_type != 'internal' or args.inspection_material):
+    supplied = any(v is not None for v in (args.copy_to, args.issue_unit, args.print_count))
+    if (args.execution_layout or args.distribution_template or args.keep_table_together or supplied) and (args.sign_type != 'internal' or args.inspection_material):
         parser.error('真实执行排版及固定印发栏仅用于--sign-type internal且非迎检文件')
     if args.appointment_notice and not args.inspection_material:
         parser.error('任职通知原内容分支须声明迎检用途')
@@ -188,8 +193,10 @@ def main():
             dropped_bold.append({'text': run.text[:80], 'issue': '原稿局部加粗被扩展到普通文字'})
         return any(visible)
 
+    title_nodes = {p._p for p in find_title_paragraphs(doc.paragraphs, args.title)} if args.title and not args.no_title else set()
+
     def is_title(paragraph):
-        return not args.no_title and args.title and canonical_title(paragraph.text) == canonical_title(args.title)
+        return paragraph._p in title_nodes
 
     if args.no_title:
         add('任职迎检原稿无标题时不新增正文标题', 'pass' if args.source and source_content_equal else 'manual',
@@ -327,7 +334,7 @@ def main():
     else:
         add("红线约178毫米、2磅粗、伸出正文版心", "manual", "模板使用图形等非段落边框时需测量渲染效果")
 
-    circulation_prefixes = ("主题：", "抄送：", "抄报：", "发文：", "印发：")
+    distribution_nodes = set()
     if args.inspection_material:
         visible_text = "".join(doc._element.body.xpath('.//w:t/text()'))
         furniture = re.findall(r"签\s*发\s*人\s*[:：]|(?:主题|抄报|抄送|发文|印发)\s*[:：]|共印\s*\d+\s*份", visible_text)
@@ -336,7 +343,6 @@ def main():
         add("迎检文件无遗留印发黑横线/文本框", "manual", "逐页核查原印发区域，含图形线条；不删除红色分隔线")
     elif args.sign_type == "internal":
         signers = [(idx, p) for idx, p in paragraphs if is_signer_paragraph(p)]
-        circulation = [(idx, p) for idx, p in paragraphs if p.text.strip().startswith(circulation_prefixes)]
         add("内发文包含签发人栏", "pass" if signers else "review", [idx for idx, _ in signers], "error" if not signers else "info")
         signer_layout_ok = False
         signer_evidence = {}
@@ -375,15 +381,6 @@ def main():
         add("内发文签发栏及红线位置按同类样本设置",
             "pass" if signer_layout_ok else "review", signer_evidence,
             "info" if signer_layout_ok else "error")
-        add("内发文包含主题、抄送、发文和共印印发栏", "pass" if len(circulation) == 3 and any("共印" in p.text for _, p in circulation) else "review",
-            {"paragraphs": [{"index": idx, "text": p.text} for idx, p in circulation]},
-            "error" if len(circulation) != 3 or not any("共印" in p.text for _, p in circulation) else "info")
-        if circulation:
-            first, last = circulation[0][1], circulation[-1][1]
-            has_top = bool(first._p.xpath('./w:pPr/w:pBdr/w:top[@w:val="single"]'))
-            has_bottom = bool(last._p.xpath('./w:pPr/w:pBdr/w:bottom[@w:val="single"]'))
-            add("内发印发栏上下为黑色实线", "pass" if has_top and has_bottom else "review",
-                {"top": has_top, "bottom": has_bottom}, "error" if not (has_top and has_bottom) else "info")
     footer_issues = []
     for i, section in enumerate(doc.sections, 1):
         footer = section.footer
@@ -401,7 +398,7 @@ def main():
 
     title_hits = []
     if args.title and not args.no_title:
-        title_hits = [(idx, p) for idx, p in paragraphs if canonical_title(p.text) == canonical_title(args.title)]
+        title_hits = [(idx, p) for idx, p in paragraphs if is_title(p)]
         add("正文标题与传入标题一致", "pass" if title_hits else "review", [idx for idx, _ in title_hits], "error" if not title_hits else "info")
         expected_name = official_filename(args.title, issuing_number)
         name_ok = args.docx.name == expected_name
@@ -412,19 +409,10 @@ def main():
             "检查渲染后间距；autoSpaceDN/DE仅是复现方式，不保证实际字形间隔")
         title_issues = []
         for idx, paragraph in title_hits:
-            for run in paragraph.runs:
-                if not run.text.strip():
-                    continue
-                effective_issues = run_format_issues(run, font='黑体', size=22, bold=run_bold_expectation(paragraph, run))
-                if effective_issues:
-                    title_issues.append({'paragraph': idx, 'text': run.text[:30], **effective_issues})
-                font_name = east_asia_font(run) or run.font.name
-                size = pt(run.font.size)
-                if font_name and "黑体" not in font_name and "SimHei" not in font_name:
-                    title_issues.append({"paragraph": idx, "font": font_name, "text": run.text[:20]})
-                if size is not None and abs(size - 22) > 0.5:
-                    title_issues.append({"paragraph": idx, "size_pt": size, "text": run.text[:20]})
-        add("标题黑体二号，原有加粗保留", "pass" if title_hits and not title_issues else "review", title_issues[:20] if title_issues else [idx for idx, _ in title_hits], "error" if title_issues else "info")
+            problem = title_format_issues(paragraph)
+            if problem:
+                title_issues.append({'paragraph': idx, **problem})
+        add("标题黑体二号、居中、不加粗", "pass" if title_hits and not title_issues else "review", title_issues[:20] if title_issues else [idx for idx, _ in title_hits], "error" if title_issues else "info")
         title_spacing_issues = []
         for idx, paragraph in title_hits:
             before = pt(paragraph.paragraph_format.space_before)
@@ -483,18 +471,35 @@ def main():
         recipient_position = recipient_layout_issues(recipient_paragraph)
         add('主送单位顶格：左对齐、零缩进、每行开头无空格或制表位',
             'fail' if recipient_position else 'pass', recipient_position, 'error' if recipient_position else 'info')
+    if args.sign_type == 'internal' and not args.inspection_material:
+        try:
+            template = resolve_template(recipient_paragraph.text if recipient_paragraph is not None else None,
+                                        read_template(args.distribution_template) if args.distribution_template else None,
+                                        copy_to=args.copy_to, issue_unit=args.issue_unit, print_count=args.print_count)
+            distribution_nodes = {p._p for p in find_block(doc)[0]}
+            problems = block_issues(doc, args.title, template)
+        except (OSError, ValueError) as exc:
+            problems = [{'issue': str(exc)}]
+            template = None
+        add('内发印发栏三行内容、上方单黑线、仿宋小四及共印份数右对齐',
+            'fail' if problems else 'pass', problems, 'error' if problems else 'info')
+        if not problems:
+            verified = template is not None and bool(args.title)
+            add('印发栏与已核实的模板或字段逐项一致', 'pass' if verified else 'manual',
+                '已比对主题、抄送、发文单位、印数' if verified else '需用本次标题和已核实的印发字段或模板比对')
     body_candidates = [
         (idx, p)
         for idx, p in paragraphs
         if not is_title(p)
         and p.text.strip() != issuing_number
         and not is_signer_paragraph(p)
-        and not p.text.strip().startswith(circulation_prefixes)
+        and p._p not in distribution_nodes
     ]
     font_issues = []
     recipient_font_issues = []
     heading_font_issues = []
     paragraph_issues = []
+    body_indent_issues = []
     alignment_issues = []
     semicolon_hits = []
     signatures = {p._p for _, p in paragraphs if p.text.strip() in (args.expected_company, args.expected_mine, '大饭铺煤矿')
@@ -512,9 +517,12 @@ def main():
         spacing_problem = spacing_issues(paragraph)
         if on(effective_ppr(paragraph, 'snapToGrid').get('val')):
             spacing_problem['snapToGrid'] = 'enabled'
-        indent_problem = {} if paragraph._p in signatures else indent_issues(paragraph, chars=0 if paragraph is recipient_paragraph else 2)
-        if spacing_problem or indent_problem:
-            paragraph_issues.append({'paragraph': idx, 'spacing': spacing_problem, 'indent': indent_problem})
+        if paragraph._p not in signatures and paragraph is not recipient_paragraph:
+            indent_problem = indent_issues(paragraph, chars=2)
+            if indent_problem:
+                body_indent_issues.append({'paragraph': idx, 'text': paragraph.text[:50], 'indent': indent_problem})
+        if spacing_problem:
+            paragraph_issues.append({'paragraph': idx, 'spacing': spacing_problem})
         allow_adjustment = args.allow_table_spacing_adjustment and bool(doc.tables)
         line_pt = pt(pf.line_spacing) if pf.line_spacing_rule == WD_LINE_SPACING.EXACTLY else None
         if line_pt is None or not (25 <= line_pt <= 28 if allow_adjustment else abs(line_pt - 28) < 0.05):
@@ -544,6 +552,8 @@ def main():
     add('一级独立小标题仿宋四号且加粗', 'fail' if heading_font_issues else 'pass', heading_font_issues,
         'error' if heading_font_issues else 'info')
     add("正文段前段后为0、默认固定28磅（有表格局部压缩须显式声明）", "pass" if not paragraph_issues else "review", paragraph_issues[:20], "error" if paragraph_issues else "info")
+    add('正文、小标题和条目首行缩进2字符，续行顶格', 'fail' if body_indent_issues else 'pass',
+        body_indent_issues, 'error' if body_indent_issues else 'info')
     add('主送及普通正文左对齐，任职条目不居中', 'fail' if alignment_issues else 'pass', alignment_issues,
         'error' if alignment_issues else 'info')
     add("正文条目末尾标点", "pass" if not semicolon_hits else "review", semicolon_hits,
@@ -615,7 +625,7 @@ def main():
             date_issues.append({'text': p.text, 'issue': 'leading_zero'})
     add('落款日期为有效阿拉伯日期且无前导0', 'fail' if not dates or date_issues else 'pass',
         date_issues or {'date_count': len(dates)}, 'error' if not dates or date_issues else 'info')
-    mine = args.expected_mine or ('大饭铺煤矿' if '大饭铺煤矿' in full_text else None)
+    mine = args.expected_mine or ('大饭铺煤矿' if any(p.text.strip() == '大饭铺煤矿' for _, p in paragraphs) else None)
     separate_signature = bool(companies) and (mine is None or any(p.text.strip() == mine for _, p in paragraphs))
     add('公司与矿名在独立段落分行', 'pass' if separate_signature else 'fail',
         {'company_paragraph_count': len(companies), 'mine': mine}, 'info' if separate_signature else 'error')
@@ -661,6 +671,8 @@ def main():
 
     if args.source:
         for p in doc.paragraphs:
+            if is_title(p):
+                continue
             offset = 0
             for run in text_runs(p):
                 flags = source_masks[p._p][offset:offset + len(run.text)]
@@ -692,19 +704,17 @@ def main():
     else:
         add('完整渲染页面无多余空白页', 'manual', '须传--page-images最终完整渲染目录并逐页目测；未提供图像不能宣称无空白页')
     if not args.title and not args.no_title:
-        add("标题黑体二号，原有加粗保留", "manual", "请传入 --title 后自动检查标题段落")
+        add("标题黑体二号、居中、不加粗", "manual", "请传入 --title 后自动检查标题段落")
     add("红头颜色、红线、右下角落款、页码和上长下短", "manual", "需渲染页面图片或用目标办公软件目测确认")
     add("公司落款靠近版心右边界，矿名和日期以公司为基准居中", "manual", "核对公司名称实际字宽；不得仅凭固定220磅左缩进或与旧版相比平移5毫米验收")
     add('序号语义、附件范围及未知结束语', 'manual', '机械规则已独立检查；完整词语、条目是否完整与附件业务范围仍需逐页确认')
 
     if args.execution_layout:
         from revise_internal_execution_docx import execution_issues
-        template = json.loads(args.distribution_template.read_text()) if args.distribution_template else None
-        issues = execution_issues(doc, args.title or '', template, args.keep_table_together)
+        issues = execution_issues(doc, args.title or '', None, args.keep_table_together,
+                                  no_recipient=args.no_recipient)
         add('真实执行内发文表格、序号、缩进和标点专项检查', 'fail' if issues else 'pass', issues,
             'error' if issues else 'info')
-        add('固定印发栏使用已确认模板且只替换文件名称', 'pass' if template is not None else 'manual',
-            '已核对模板' if template is not None else '须提供固定抄送范围、发文单位和份数，不能用占位文字冒充固定值')
         add('渲染行首无逗号句号等闭合标点，表题与表格无大块留白', 'manual', '逐页检查，XML禁则和keepNext不是实际显示验收')
     failed = sum(c['status'] == 'fail' for c in checks)
     pending = sum(c['status'] in ('review', 'manual') for c in checks)
